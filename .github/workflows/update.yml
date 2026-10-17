@@ -5,7 +5,7 @@ on:
 
   schedule:
     # GitHub cron uses UTC.
-    - cron: "0 1,6,10,12,16,19,23 * * *"
+    - cron: "0 4 1 * *"
 
 permissions:
   contents: read
