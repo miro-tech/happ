@@ -1,3 +1,4 @@
+
 name: Update V2Ray configs
 
 on:
@@ -12,7 +13,7 @@ permissions:
 
 jobs:
   update:
-    name: Parse latest happvpn post
+    name: Parse Telegram channels
     runs-on: ubuntu-latest
 
     steps:
@@ -35,20 +36,20 @@ jobs:
       # ============================================================
       - name: Install dependencies
         run: |
+          set -e
           python -m pip install --upgrade pip
           pip install requests
 
       # ============================================================
-      # Parse latest Telegram post
+      # Parse latest Telegram posts
       # ============================================================
-      - name: Parse latest Telegram post
+      - name: Parse latest Telegram posts
         env:
           GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
           GIST_ID: ${{ secrets.GIST_ID }}
 
-          TELEGRAM_CHANNEL: happvpn
+          TELEGRAM_CHANNELS: happvpn,vpnruss1,happvpnruss
 
-          # Gist contains ordinary URI list
           GIST_FILENAME: happ.txt
 
           REQUEST_TIMEOUT: "60"
@@ -125,10 +126,7 @@ jobs:
 
           print(f"[GIST] URI lines: {len(lines)}")
 
-          # Проверяем, что это действительно список URI,
-          # а не JSON.
-          bad = []
-
+          # Validate the old URI subscription format.
           protocols = (
               "vless://",
               "vmess://",
@@ -141,6 +139,8 @@ jobs:
               "tuic://",
               "wireguard://",
           )
+
+          bad = []
 
           for line in lines:
               if not line.startswith(protocols):
@@ -176,3 +176,16 @@ jobs:
 
           echo \
             "[BASE64] Base64 size:   $(wc -c < happ_base64.txt) bytes"
+
+      # ============================================================
+      # Upload workflow artifacts
+      # ============================================================
+      - name: Upload subscription files
+        uses: actions/upload-artifact@v4
+        with:
+          name: happ-subscription
+          path: |
+            happ.txt
+            happ_base64.txt
+          if-no-files-found: error
+          retention-days: 7
