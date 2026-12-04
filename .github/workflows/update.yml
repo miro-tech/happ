@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   update:
-    name: Parse Telegram channels
+    name: Parse, deduplicate and encode configs
     runs-on: ubuntu-latest
 
     steps:
@@ -24,7 +24,7 @@ jobs:
         uses: actions/checkout@v4
 
       # ============================================================
-      # Python
+      # Setup Python
       # ============================================================
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -32,7 +32,7 @@ jobs:
           python-version: "3.12"
 
       # ============================================================
-      # Dependencies
+      # Install dependencies
       # ============================================================
       - name: Install dependencies
         run: |
@@ -41,7 +41,7 @@ jobs:
           pip install requests
 
       # ============================================================
-      # Parse latest Telegram posts
+      # Parse Telegram channels and update Gist
       # ============================================================
       - name: Parse latest Telegram posts
         env:
@@ -51,7 +51,6 @@ jobs:
           TELEGRAM_CHANNELS: happvpn,vpnruss1,happvpnruss
 
           GIST_FILENAME: happ.txt
-
           REQUEST_TIMEOUT: "60"
           MAX_SOURCE_SIZE: "10485760"
 
@@ -59,15 +58,87 @@ jobs:
           set -e
 
           echo "[PARSER] Starting parser..."
-
           python parser.py
-
           echo "[PARSER] Parser completed."
 
       # ============================================================
-      # Download clean URI list from Gist
+      # Download the complete JSON from the permanent Raw URL
       # ============================================================
-      - name: Download URI list from Gist
+      - name: Download current Gist JSON
+        run: |
+          set -e
+
+          echo "[DOWNLOAD] Downloading Gist..."
+
+          curl -fsSL \
+            -H "Cache-Control: no-cache" \
+            "https://gist.githubusercontent.com/miro-tech/0b4bb8d38cc08ef98b0d91bd5e5b7ce2/raw/happ.txt" \
+            -o happ_original.json
+
+          echo "[DOWNLOAD] Downloaded file size:"
+          wc -c happ_original.json
+
+      # ============================================================
+      # Deduplicate all JSON objects
+      # ============================================================
+      - name: Deduplicate JSON configs
+        run: |
+          set -e
+
+          python - <<'PY'
+          import json
+
+          INPUT = "happ_original.json"
+          OUTPUT = "happ.txt"
+
+          print("[DEDUP] Reading JSON...")
+
+          with open(INPUT, "r", encoding="utf-8") as f:
+              data = json.load(f)
+
+          if not isinstance(data, list):
+              raise SystemExit(
+                  "[ERROR] Expected a JSON array, got "
+                  + type(data).__name__
+              )
+
+          original_count = len(data)
+
+          seen = set()
+          unique = []
+
+          for config in data:
+              key = json.dumps(
+                  config,
+                  sort_keys=True,
+                  separators=(",", ":"),
+                  ensure_ascii=False
+              )
+
+              if key not in seen:
+                  seen.add(key)
+                  unique.append(config)
+
+          removed = original_count - len(unique)
+
+          with open(OUTPUT, "w", encoding="utf-8") as f:
+              json.dump(
+                  unique,
+                  f,
+                  ensure_ascii=False,
+                  separators=(",", ":")
+              )
+
+          print(f"[DEDUP] Original configs: {original_count}")
+          print(f"[DEDUP] Unique configs:   {len(unique)}")
+          print(f"[DEDUP] Removed:          {removed}")
+          print("[DEDUP] happ.txt saved.")
+          PY
+
+      # ============================================================
+      # Update Gist with deduplicated JSON
+      # ============================================================
+      - name: Update Gist with deduplicated JSON
         env:
           GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
           GIST_ID: ${{ secrets.GIST_ID }}
@@ -75,117 +146,88 @@ jobs:
         run: |
           set -e
 
-          echo "[GIST] Downloading happ.txt..."
-
-          curl -fsSL \
-            --connect-timeout 30 \
-            --max-time 120 \
-            -H "Authorization: token ${GIST_TOKEN}" \
-            -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/gists/${GIST_ID}" \
-            -o gist.json
+          echo "[GIST] Uploading deduplicated JSON..."
 
           python - <<'PY'
           import json
-          from pathlib import Path
+          import os
+          import requests
 
-          data = json.loads(
-              Path("gist.json").read_text(encoding="utf-8")
+          token = os.environ["GIST_TOKEN"]
+          gist_id = os.environ["GIST_ID"]
+
+          with open("happ.txt", "r", encoding="utf-8") as f:
+              content = f.read()
+
+          url = f"https://api.github.com/gists/{gist_id}"
+
+          response = requests.patch(
+              url,
+              headers={
+                  "Authorization": f"Bearer {token}",
+                  "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28"
+              },
+              json={
+                  "files": {
+                      "happ.txt": {
+                          "content": content
+                      }
+                  }
+              },
+              timeout=60
           )
 
-          filename = "happ.txt"
+          print("[GIST] HTTP:", response.status_code)
 
-          if filename not in data["files"]:
-              raise SystemExit(
-                  f"[ERROR] {filename} not found in Gist"
-              )
+          if not response.ok:
+              print(response.text)
+              response.raise_for_status()
 
-          content = data["files"][filename]["content"]
-
-          if not content.strip():
-              raise SystemExit(
-                  "[ERROR] Gist file is empty"
-              )
-
-          Path(filename).write_text(
-              content,
-              encoding="utf-8"
-          )
-
-          print(f"[GIST] Saved {filename}")
-          print(
-              f"[GIST] Size: "
-              f"{len(content.encode('utf-8'))} bytes"
-          )
-
-          lines = [
-              x.strip()
-              for x in content.splitlines()
-              if x.strip()
-          ]
-
-          print(f"[GIST] URI lines: {len(lines)}")
-
-          # Validate the old URI subscription format.
-          protocols = (
-              "vless://",
-              "vmess://",
-              "trojan://",
-              "ss://",
-              "ssconf://",
-              "hysteria://",
-              "hysteria2://",
-              "hy2://",
-              "tuic://",
-              "wireguard://",
-          )
-
-          bad = []
-
-          for line in lines:
-              if not line.startswith(protocols):
-                  bad.append(line[:100])
-
-          if bad:
-              print(
-                  "[WARNING] Some lines are not "
-                  "recognized URI:"
-              )
-
-              for item in bad[:10]:
-                  print(f"  {item}")
-
-          print("[GIST] Validation completed.")
+          print("[GIST] Updated successfully.")
           PY
 
       # ============================================================
-      # Encode clean URI list to Base64
+      # Create Base64 after deduplication
       # ============================================================
-      - name: Encode URI list to Base64
+      - name: Create Base64 file
         run: |
           set -e
 
-          echo "[BASE64] Encoding happ.txt..."
+          echo "[BASE64] Encoding deduplicated JSON..."
 
           base64 -w 0 happ.txt > happ_base64.txt
 
-          echo "[BASE64] Done."
-
-          echo \
-            "[BASE64] Original size: $(wc -c < happ.txt) bytes"
-
-          echo \
-            "[BASE64] Base64 size:   $(wc -c < happ_base64.txt) bytes"
+          echo
+          echo "[BASE64] File created:"
+          wc -c happ_base64.txt
 
       # ============================================================
-      # Upload workflow artifacts
+      # Upload artifacts
       # ============================================================
-      - name: Upload subscription files
+      - name: Upload final files
         uses: actions/upload-artifact@v4
         with:
-          name: happ-subscription
+          name: happ-vpn-configs
           path: |
             happ.txt
             happ_base64.txt
-          if-no-files-found: error
           retention-days: 7
+
+      # ============================================================
+      # Summary
+      # ============================================================
+      - name: Workflow summary
+        run: |
+          {
+            echo "## VPN configs update"
+            echo ""
+            echo "- Telegram channels: happvpn, vpnruss1, happvpnruss"
+            echo "- JSON deduplication: completed"
+            echo "- Gist update: completed"
+            echo "- Base64 generation: completed"
+            echo ""
+            echo "### Files"
+            echo "- happ.txt"
+            echo "- happ_base64.txt"
+          } >> "$GITHUB_STEP_SUMMARY"
