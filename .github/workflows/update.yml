@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   update:
-    name: Parse, deduplicate and encode configs
+    name: Parse, deduplicate and publish configs
     runs-on: ubuntu-latest
 
     steps:
@@ -26,22 +26,18 @@ jobs:
       # ============================================================
       # Setup Python
       # ============================================================
-      - name: Set up Python
+      - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      # ============================================================
-      # Install dependencies
-      # ============================================================
       - name: Install dependencies
         run: |
-          set -e
           python -m pip install --upgrade pip
           pip install requests
 
       # ============================================================
-      # Parse Telegram channels and update Gist
+      # Parse Telegram channels
       # ============================================================
       - name: Parse latest Telegram posts
         env:
@@ -49,166 +45,260 @@ jobs:
           GIST_ID: ${{ secrets.GIST_ID }}
 
           TELEGRAM_CHANNELS: happvpn,vpnruss1,happvpnruss
-
           GIST_FILENAME: happ.txt
-          REQUEST_TIMEOUT: "60"
-          MAX_SOURCE_SIZE: "10485760"
 
         run: |
-          set -e
-
-          echo "[PARSER] Starting parser..."
           python parser.py
-          echo "[PARSER] Parser completed."
 
       # ============================================================
-      # Download the complete JSON from the permanent Raw URL
+      # Download current Gist JSON
       # ============================================================
-      - name: Download current Gist JSON
+      - name: Download Gist JSON
         run: |
           set -e
 
-          echo "[DOWNLOAD] Downloading Gist..."
+          RAW_URL="https://gist.githubusercontent.com/miro-tech/0b4bb8d38cc08ef98b0d91bd5e5b7ce2/raw/happ.txt"
 
-          curl -fsSL \
-            -H "Cache-Control: no-cache" \
-            "https://gist.githubusercontent.com/miro-tech/0b4bb8d38cc08ef98b0d91bd5e5b7ce2/raw/happ.txt" \
+          echo "[GIST] Downloading happ.txt..."
+
+          curl -fLsS \
+            --retry 3 \
+            --retry-delay 3 \
+            --max-time 120 \
+            "$RAW_URL" \
             -o happ_original.json
 
-          echo "[DOWNLOAD] Downloaded file size:"
-          wc -c happ_original.json
+          echo "[GIST] Downloaded:"
+          ls -lh happ_original.json
 
       # ============================================================
-      # Deduplicate all JSON objects
+      # Global outbound deduplication
       # ============================================================
-      - name: Deduplicate JSON configs
+      - name: Global outbound deduplication
         run: |
-          set -e
-
           python - <<'PY'
           import json
+          import sys
 
-          INPUT = "happ_original.json"
-          OUTPUT = "happ.txt"
+          INPUT_FILE = "happ_original.json"
+          OUTPUT_FILE = "happ.txt"
+
+          # These are not proxy nodes.
+          NON_PROXY_PROTOCOLS = {
+              "freedom",
+              "blackhole",
+          }
 
           print("[DEDUP] Reading JSON...")
 
-          with open(INPUT, "r", encoding="utf-8") as f:
-              data = json.load(f)
+          try:
+              with open(INPUT_FILE, "r", encoding="utf-8") as f:
+                  configs = json.load(f)
+          except Exception as e:
+              print(f"[ERROR] Cannot read JSON: {e}")
+              sys.exit(1)
 
-          if not isinstance(data, list):
-              raise SystemExit(
-                  "[ERROR] Expected a JSON array, got "
-                  + type(data).__name__
-              )
+          if not isinstance(configs, list):
+              print("[ERROR] JSON root must be an array.")
+              sys.exit(1)
 
-          original_count = len(data)
+          # One global index for all configuration documents.
+          seen = {}
 
-          seen = set()
-          unique = []
+          original_nodes = 0
+          unique_nodes = 0
+          removed_nodes = 0
 
-          for config in data:
-              key = json.dumps(
-                  config,
-                  sort_keys=True,
-                  separators=(",", ":"),
-                  ensure_ascii=False
-              )
+          def replace_tags(value, tag_map):
+              """Replace references to removed outbound tags."""
+              if isinstance(value, dict):
+                  return {
+                      key: replace_tags(item, tag_map)
+                      for key, item in value.items()
+                  }
 
-              if key not in seen:
-                  seen.add(key)
-                  unique.append(config)
+              if isinstance(value, list):
+                  return [
+                      replace_tags(item, tag_map)
+                      for item in value
+                  ]
 
-          removed = original_count - len(unique)
+              if isinstance(value, str):
+                  return tag_map.get(value, value)
 
-          with open(OUTPUT, "w", encoding="utf-8") as f:
+              return value
+
+          for config_index, config in enumerate(configs):
+              if not isinstance(config, dict):
+                  continue
+
+              outbounds = config.get("outbounds", [])
+
+              if not isinstance(outbounds, list):
+                  continue
+
+              kept_outbounds = []
+              tag_map = {}
+
+              for outbound in outbounds:
+                  if not isinstance(outbound, dict):
+                      kept_outbounds.append(outbound)
+                      continue
+
+                  protocol = str(
+                      outbound.get("protocol", "")
+                  ).lower()
+
+                  # Keep direct/block outbounds unchanged.
+                  if protocol in NON_PROXY_PROTOCOLS:
+                      kept_outbounds.append(outbound)
+                      continue
+
+                  original_nodes += 1
+
+                  # Compare the complete outbound except its tag.
+                  identity = dict(outbound)
+                  identity.pop("tag", None)
+
+                  identity_key = json.dumps(
+                      identity,
+                      sort_keys=True,
+                      separators=(",", ":"),
+                      ensure_ascii=False
+                  )
+
+                  current_tag = outbound.get("tag")
+
+                  if identity_key not in seen:
+                      seen[identity_key] = current_tag
+                      kept_outbounds.append(outbound)
+                      unique_nodes += 1
+
+                  else:
+                      removed_nodes += 1
+
+                      original_tag = current_tag
+                      canonical_tag = seen[identity_key]
+
+                      if (
+                          original_tag
+                          and canonical_tag
+                          and original_tag != canonical_tag
+                      ):
+                          tag_map[original_tag] = canonical_tag
+
+              config["outbounds"] = kept_outbounds
+
+              # Update routing references to removed outbound tags.
+              if tag_map and "routing" in config:
+                  config["routing"] = replace_tags(
+                      config["routing"],
+                      tag_map
+                  )
+
+          print()
+          print("========================================")
+          print("[GLOBAL OUTBOUND DEDUPLICATION]")
+          print("========================================")
+          print(f"[RESULT] Config documents: {len(configs)}")
+          print(f"[RESULT] Original proxy nodes: {original_nodes}")
+          print(f"[RESULT] Unique proxy nodes:   {unique_nodes}")
+          print(f"[RESULT] Removed duplicates:  {removed_nodes}")
+          print("========================================")
+
+          with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
               json.dump(
-                  unique,
+                  configs,
                   f,
                   ensure_ascii=False,
                   separators=(",", ":")
               )
 
-          print(f"[DEDUP] Original configs: {original_count}")
-          print(f"[DEDUP] Unique configs:   {len(unique)}")
-          print(f"[DEDUP] Removed:          {removed}")
-          print("[DEDUP] happ.txt saved.")
+          print(f"[DONE] Saved {OUTPUT_FILE}")
+
           PY
 
+          echo
+          echo "[FILE] Result:"
+          ls -lh happ.txt
+
       # ============================================================
-      # Update Gist with deduplicated JSON
+      # Update Gist
       # ============================================================
-      - name: Update Gist with deduplicated JSON
+      - name: Update Gist
         env:
           GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
           GIST_ID: ${{ secrets.GIST_ID }}
 
         run: |
-          set -e
-
-          echo "[GIST] Uploading deduplicated JSON..."
-
           python - <<'PY'
-          import json
           import os
           import requests
+          import sys
 
           token = os.environ["GIST_TOKEN"]
           gist_id = os.environ["GIST_ID"]
 
-          with open("happ.txt", "r", encoding="utf-8") as f:
+          filename = "happ.txt"
+
+          with open(filename, "r", encoding="utf-8") as f:
               content = f.read()
 
           url = f"https://api.github.com/gists/{gist_id}"
 
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+          }
+
+          payload = {
+              "files": {
+                  filename: {
+                      "content": content
+                  }
+              }
+          }
+
+          print("[GIST] Updating happ.txt...")
+
           response = requests.patch(
               url,
-              headers={
-                  "Authorization": f"Bearer {token}",
-                  "Accept": "application/vnd.github+json",
-                  "X-GitHub-Api-Version": "2022-11-28"
-              },
-              json={
-                  "files": {
-                      "happ.txt": {
-                          "content": content
-                      }
-                  }
-              },
+              headers=headers,
+              json=payload,
               timeout=60
           )
 
-          print("[GIST] HTTP:", response.status_code)
+          print(f"[GIST] HTTP {response.status_code}")
 
           if not response.ok:
               print(response.text)
-              response.raise_for_status()
+              sys.exit(1)
 
           print("[GIST] Updated successfully.")
+
           PY
 
       # ============================================================
-      # Create Base64 after deduplication
+      # Create Base64 subscription
       # ============================================================
       - name: Create Base64 file
         run: |
           set -e
 
-          echo "[BASE64] Encoding deduplicated JSON..."
-
           base64 -w 0 happ.txt > happ_base64.txt
+          printf '\n' >> happ_base64.txt
 
-          echo
-          echo "[BASE64] File created:"
-          wc -c happ_base64.txt
+          echo "[BASE64] Created happ_base64.txt"
+          ls -lh happ_base64.txt
 
       # ============================================================
       # Upload artifacts
       # ============================================================
-      - name: Upload final files
+      - name: Upload subscription files
         uses: actions/upload-artifact@v4
         with:
-          name: happ-vpn-configs
+          name: happ-subscription
           path: |
             happ.txt
             happ_base64.txt
@@ -218,16 +308,12 @@ jobs:
       # Summary
       # ============================================================
       - name: Workflow summary
+        if: always()
         run: |
-          {
-            echo "## VPN configs update"
-            echo ""
-            echo "- Telegram channels: happvpn, vpnruss1, happvpnruss"
-            echo "- JSON deduplication: completed"
-            echo "- Gist update: completed"
-            echo "- Base64 generation: completed"
-            echo ""
-            echo "### Files"
-            echo "- happ.txt"
-            echo "- happ_base64.txt"
-          } >> "$GITHUB_STEP_SUMMARY"
+          echo "## V2Ray configuration update" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Telegram channels: happvpn, vpnruss1, happvpnruss" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Global outbound deduplication: enabled" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Duplicate comparison: complete outbound JSON, excluding tag" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Gist file: happ.txt" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Base64 file: happ_base64.txt" >> "$GITHUB_STEP_SUMMARY"
